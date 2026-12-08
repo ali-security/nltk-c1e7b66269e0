@@ -114,3 +114,205 @@ def test_trusted_raw_options_bypass_validation_but_default_path_does_not(
             ["Main"], classpath=".", trusted_raw_options=["-XX:ParallelGCThreads=1"]
         )
     assert not isinstance(exc.value, ValueError)
+
+
+# --- cmd (main-class) channel: same launcher-token injection as options -------
+# The first cmd token is the Java main class; a launcher switch or @argfile there
+# runs an arbitrary JAR / injects JVM args (CWE-88). @argfile is rejected in any
+# position because the launcher expands it wherever it appears.
+
+DANGEROUS_CMD = [
+    ["-jar", "/tmp/evil.jar"],
+    ["@/tmp/argfile"],
+    ["-XX:OnError=touch /tmp/pwned", "SomeMainClass"],
+    ["SomeMainClass", "@/tmp/argfile"],  # @argfile smuggled into a later position
+    ["-Xmx512m", "SomeMainClass"],
+    ["-Dfile.encoding=UTF-8", "SomeMainClass"],
+    [],  # no main class
+    [None],  # non-string first token
+    ["", "SomeMainClass"],  # empty first token
+    # whitespace-prefixed launcher tokens (a shell/launcher may trim them, and a
+    # main class never has surrounding whitespace) must not slip past the guard
+    [" -jar", "/tmp/evil.jar"],
+    ["\t-jar", "/tmp/evil.jar"],
+    ["\n-jar", "/tmp/evil.jar"],
+    [" @/tmp/argfile"],
+    ["SomeMainClass", " @/tmp/argfile"],
+    ["   ", "SomeMainClass"],  # whitespace-only first token
+]
+
+
+@pytest.mark.parametrize("cmd", DANGEROUS_CMD)
+def test_java_cmd_channel_rejects_launcher_tokens(stub_java_bin, cmd):
+    """A launcher switch / @argfile supplied through the cmd channel must be
+    refused before Popen, mirroring the options-channel guard."""
+    with pytest.raises(ValueError):
+        internals.java(cmd)
+
+
+def test_java_cmd_channel_allows_legitimate_main_class(stub_java_bin):
+    """A real main class followed by "-" program args (Stanford wrappers pass
+    -loadClassifier / -textFile) is not a violation: it clears the cmd guard and
+    only fails later at the (stub) java binary, never with ValueError."""
+    with pytest.raises(Exception) as exc:
+        internals.java(
+            [
+                "edu.stanford.nlp.ie.crf.CRFClassifier",
+                "-loadClassifier",
+                "model.ser.gz",
+                "-textFile",
+                "/input.txt",
+            ]
+        )
+    assert not isinstance(exc.value, ValueError)
+
+
+class _PopenIntercept(Exception):
+    """Raised by the fake Popen so the launcher command can be inspected without
+    ever executing a real process."""
+
+
+def test_option_validator_is_load_bearing(stub_java_bin, monkeypatch):
+    """Mutation test: with the per-call option validator in place a dangerous flag
+    is rejected before Popen is ever constructed; neuter the validator and the
+    SAME flag flows straight into the launcher command line -- proving the
+    validator (not some later check) is what contains the injection (CWE-88)."""
+    captured = {}
+
+    def _fake_popen(cmd, *args, **kwargs):
+        captured["cmd"] = list(cmd)
+        raise _PopenIntercept
+
+    monkeypatch.setattr(internals.subprocess, "Popen", _fake_popen)
+    danger = "-XX:OnError=touch /tmp/pwned"
+
+    # validator ON: refused before any process is spawned
+    with pytest.raises(ValueError):
+        internals.java(["SomeMainClass"], options=[danger])
+    assert "cmd" not in captured
+
+    # validator neutered: the dangerous flag reaches the launcher command
+    monkeypatch.setattr(internals, "_validate_java_options", lambda opts: None)
+    with pytest.raises(_PopenIntercept):
+        internals.java(["SomeMainClass"], options=[danger])
+    assert danger in captured["cmd"], captured
+
+
+UNICODE_WS_CMD = [
+    ["\xa0-jar", "/tmp/evil.jar"],  # NBSP-prefixed launcher switch
+    [" @/tmp/argfile"],  # en-quad-prefixed @argfile
+    ["　-version"],  # ideographic-space-prefixed switch
+]
+
+
+@pytest.mark.parametrize("cmd", UNICODE_WS_CMD)
+def test_java_cmd_channel_rejects_unicode_whitespace_prefix(stub_java_bin, cmd):
+    """str.strip() removes Unicode whitespace too, so a NBSP/en-quad-prefixed
+    launcher token cannot slip past the main-class guard."""
+    with pytest.raises(ValueError):
+        internals.java(cmd)
+
+
+# --- cmd[0] source-file mode (JEP 330): compile-and-run channel ---------------
+# The launcher COMPILES AND RUNS cmd[0] when it names a .java source file, and
+# runs a path to a runnable artifact; neither carries a "-" / "@" prefix, so only
+# requiring a dotted-identifier main-class shape closes it (CWE-94).
+
+SOURCE_FILE_CMD = [
+    ["/tmp/Evil.java"],  # absolute source file: compiled and run by the JVM
+    ["Evil.java"],  # relative source file resolved against the CWD
+    ["Evil.JAVA"],  # suffix check is case-insensitive
+    ["com.example.Main.java"],  # identifier-shaped, but a source file
+    [" Evil.java "],  # surrounding whitespace does not hide the suffix
+    ["/tmp/evil.jar"],
+    ["evil.jmod"],
+    ["Evil.class"],
+    ["Evil.java", "arg1", "-flag"],  # program args do not rescue cmd[0]
+    ["dir/Main"],  # POSIX path separator
+    ["dir\\Main"],  # Windows path separator
+    ["C:\\Users\\x\\Evil"],  # Windows absolute path
+    ["../Evil"],  # relative traversal
+    ["./Evil"],
+    ["1Main"],  # an identifier cannot start with a digit
+    ["Main."],  # empty trailing part
+    [".Main"],  # empty leading part
+    ["com..Main"],  # empty middle part
+    ["Main\x00"],  # NUL byte
+    ["Main Evil"],  # embedded whitespace
+]
+
+
+@pytest.mark.parametrize("cmd", SOURCE_FILE_CMD)
+def test_java_cmd_channel_rejects_source_file_and_paths(
+    stub_java_bin, monkeypatch, cmd
+):
+    """A .java / .jar / .jmod / .class file or any path as cmd[0] is refused
+    before Popen is ever constructed, so the JVM never compiles or runs it."""
+    captured = []
+
+    def _fake_popen(argv, *args, **kwargs):
+        captured.append(list(argv))
+        raise _PopenIntercept
+
+    monkeypatch.setattr(internals.subprocess, "Popen", _fake_popen)
+    with pytest.raises(ValueError):
+        internals.java(cmd)
+    assert captured == [], f"source-file exploit reached Popen: {captured!r}"
+
+
+LEGIT_MAIN_CLASSES = [
+    "Main",
+    "SomeMainClass",
+    "_Main",
+    "edu.stanford.nlp.ie.crf.CRFClassifier",
+    "edu.stanford.nlp.pipeline.StanfordCoreNLPServer",
+    "weka.classifiers.bayes.NaiveBayes",
+    "com.example.Outer$Inner",
+]
+
+
+@pytest.mark.parametrize("main_class", LEGIT_MAIN_CLASSES)
+def test_java_cmd_channel_accepts_dotted_main_class(
+    stub_java_bin, monkeypatch, main_class
+):
+    """Every dotted main class NLTK's wrappers pass clears the guard and reaches
+    the launcher command unchanged, right after the JVM binary."""
+    captured = {}
+
+    def _fake_popen(argv, *args, **kwargs):
+        captured["cmd"] = list(argv)
+        raise _PopenIntercept
+
+    monkeypatch.setattr(internals.subprocess, "Popen", _fake_popen)
+    with pytest.raises(_PopenIntercept):
+        internals.java([main_class, "-loadClassifier", "model.ser.gz"])
+    assert captured["cmd"] == [
+        internals._java_bin,
+        main_class,
+        "-loadClassifier",
+        "model.ser.gz",
+    ]
+
+
+def test_main_class_guard_is_load_bearing(stub_java_bin, monkeypatch):
+    """Mutation test: with the main-class guard in place a .java source file as
+    cmd[0] is refused before Popen; neuter the guard and the SAME token flows
+    straight into the launcher command line, where the JVM would compile and run
+    it -- proving the guard is what closes the JEP 330 channel (CWE-94)."""
+    captured = {}
+
+    def _fake_popen(argv, *args, **kwargs):
+        captured["cmd"] = list(argv)
+        raise _PopenIntercept
+
+    monkeypatch.setattr(internals.subprocess, "Popen", _fake_popen)
+    evil = "/tmp/Evil.java"
+
+    with pytest.raises(ValueError):
+        internals.java([evil])
+    assert "cmd" not in captured
+
+    monkeypatch.setattr(internals, "_reject_non_main_class", lambda first: None)
+    with pytest.raises(_PopenIntercept):
+        internals.java([evil])
+    assert captured["cmd"][-1] == evil, captured
