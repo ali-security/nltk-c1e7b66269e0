@@ -100,6 +100,11 @@ _DENIED_MODULE_PREFIXES = (
     "ctypes",
     "importlib",
     "runpy",
+    # importlib's frozen bootstrap modules re-export spec_from_file_location and
+    # source loaders that import/execute code from a file path (RCE); their
+    # __module__ is "_frozen_importlib[_external]", not "importlib".
+    "_frozen_importlib",
+    "_frozen_importlib_external",
     "builtins",  # builtins.int etc. must be requested via allowed_globals
     "webbrowser",
     "pdb",
@@ -114,6 +119,36 @@ _DENIED_MODULE_PREFIXES = (
     "numpy.ctypeslib",
     "numpy.distutils",
     "numpy.testing",
+    # numpy.lib file-I/O sinks (npyio/_npyio_impl recfromtxt etc., format.open_memmap)
+    # keep __module__ under numpy.lib, dodging the export-name denylist (CWE-502).
+    "numpy.lib",
+    # numpy record-array module: rec.fromfile (arbitrary file read) and friends
+    # resolve to __module__ "numpy.rec", again outside the export-name denylist;
+    # deny the subtree under every requested spelling (CWE-502).
+    "numpy.rec",
+    "numpy.core.records",
+    "numpy._core.records",
+    # numpy.ma.mrecords.openfile / fromtextfile open a file by path.
+    "numpy.ma.mrecords",
+    # numpy.compat.npy_load_module loads/executes a module from a file path
+    # (arbitrary code execution); deny numpy.compat wholesale (CWE-502).
+    "numpy.compat",
+    # File-read/write and network sinks under scipy/sklearn/pandas: scipy.io
+    # (mmwrite/loadmat), scipy.datasets (network download + cache write),
+    # sklearn.datasets (fetch_openml/load_*), and every pandas.io reader
+    # (read_csv/read_hdf/read_sql/read_html/HDFStore/ExcelFile, ...). Their real
+    # __module__ lives under these prefixes, so the post-resolution check denies
+    # them even when the request names a top-level re-export (pandas.read_csv).
+    # No model pickle needs any of them.
+    "scipy.io",
+    "scipy.datasets",
+    # scipy.sparse.load_npz/save_npz read/write a file; the rest of scipy.sparse
+    # (csr_matrix, ...) stays allowed for genuine model matrices.
+    "scipy.sparse._matrix_io",
+    "sklearn.datasets",
+    "pandas.io",
+    # pandas.compat.pickle_compat is a nested-unpickle sink (loads/Unpickler).
+    "pandas.compat",
     "nltk.tokenize.repp",
     "nltk.internals",
 )
@@ -138,7 +173,64 @@ _DENIED_GLOBALS = frozenset(
         ("numpy", "memmap"),
         ("numpy", "DataSource"),
         ("numpy", "vectorize"),
+        # numpy callables that invoke a supplied function -- a REDUCE gadget can
+        # ride them to call another reconstructed callable.
+        ("numpy", "apply_along_axis"),
+        ("numpy", "apply_over_axes"),
+        ("numpy", "frompyfunc"),
+        ("numpy", "piecewise"),
+        # scipy low-level C callback wrapper.
+        ("scipy", "LowLevelCallable"),
+        ("scipy._lib._ccallback", "LowLevelCallable"),
         ("pandas", "read_pickle"),
+    }
+)
+
+# Dangerous callables (arbitrary file read/write, module load, nested unpickle,
+# matlab/svmlight/openml I/O) that the scientific stack re-exports under many
+# submodule paths (numpy.fromfile / numpy.rec.fromfile / numpy.ma.core.fromfile,
+# ...). Denied by resolved *qualname* in :meth:`_resolve` so an alias under any
+# numpy/scipy/sklearn/pandas submodule is caught, not just the enumerated
+# (module, name) pairs above (CWE-502). No model-reconstruct global shares these
+# names, so legitimate loads are unaffected.
+_DENIED_SCISTACK_QUALNAMES = frozenset(
+    {
+        "fromfile",
+        "recfromtxt",
+        "recfromcsv",
+        "genfromtxt",
+        "loadtxt",
+        "fromregex",
+        "load",
+        "save",
+        "savez",
+        "savez_compressed",
+        "savetxt",
+        "memmap",
+        "open_memmap",
+        "read_array",
+        "write_array",
+        "NpzFile",
+        "DataSource",
+        "npy_load_module",
+        "load_library",
+        "loadmat",
+        "savemat",
+        "mmread",
+        "mmwrite",
+        "load_svmlight_file",
+        "load_svmlight_files",
+        "dump_svmlight_file",
+        "fetch_openml",
+        "read_pickle",
+        # file read/write and file-open sinks found in otherwise-allowed sci
+        # submodules (scipy.sparse, numpy.ma.mrecords, numpy._core, pandas._libs).
+        "load_npz",
+        "save_npz",
+        "openfile",
+        "fromtextfile",
+        "_load_from_filelike",
+        "TextReader",
     }
 )
 
@@ -234,6 +326,21 @@ class AllowlistUnpickler(pickle.Unpickler):
                 f"global '{module}.{name}' ({true_module}.{true_qualname}) is a "
                 "denied callable and cannot be reconstructed from an untrusted "
                 "pickle"
+            )
+        # Robust catch-all: the same dangerous callable (numpy.fromfile,
+        # recfromtxt, npy_load_module, scipy.io.mmwrite, ...) is re-exported under
+        # many submodule paths, each with a different __module__, so an
+        # export-name / prefix denylist keeps missing aliases. Deny by resolved
+        # qualname within the scientific stack (CWE-502).
+        if (
+            true_qualname in _DENIED_SCISTACK_QUALNAMES
+            and (true_module or "").split(".")[0]
+            in ("numpy", "scipy", "sklearn", "pandas")
+            and (true_module, true_qualname) not in _SAFE_DENIED_GLOBALS
+        ):
+            raise pickle.UnpicklingError(
+                f"global '{module}.{name}' ({true_module}.{true_qualname}) is a "
+                "scientific-stack file/module I/O sink and cannot be reconstructed"
             )
         return obj
 
